@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.bak
+*.bak-*
+data/tmp/
+data/jobs.json
+data/engine_python.json

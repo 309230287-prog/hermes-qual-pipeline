@@ -1,0 +1,8 @@
+name: qual-pipeline
+version: 0.1.0
+description: "资质流水线：把一批产品资质资料合并成一份 PDF、统一 A4、逐页盖检测专用章、归档到资质整理平台同款目录。左侧导航页可浏览/挑文件夹、选印章与章体宽度、看实时进度与归档批次。引擎与 DSH 版共用同一份 qual_engine.py。"
+author: weis
+kind: standalone
+requires_hermes: ">=0.21.5"
+platforms:
+  - windows
