@@ -1111,20 +1111,20 @@ function Page({ ctx }) {
     // ---------------------------------------------------------------- 归档批次
     jsx('div', { key: 'c4', className: 'qp-card', children: [
       jsx('div', { key: 'h', className: 'qp-card-head', children: [
-        jsx('span', { key: 't', className: 'qp-card-title', children: '归档里最近的批次' }),
+        jsx('span', { key: 't', className: 'qp-card-title', children: '归档里最近的产品' }),
         jsx('div', { key: 'g', style: { flex: 1 } }),
         jsx('button', { key: 'r', className: 'qp-btn qp-btn-sm', onClick: reload, children: '刷新' }),
       ] }),
       batches.length
         ? jsx('ul', { key: 'l', className: 'qp-list', children: batches.map((item) =>
-          jsx('li', { key: item.batch, className: 'qp-item', children: [
+          jsx('li', { key: item.product, className: 'qp-item', children: [
             jsx('div', { key: 'm', className: 'qp-item-main', children: [
-              jsx('div', { key: 'b', className: 'qp-mono', children: item.batch }),
-              jsx('div', { key: 's', className: 'qp-item-sub', children: '合并 ' + (item.merged || 0) + ' 份 · 盖章 ' + (item.stamped || 0) + ' 份' }),
+              jsx('div', { key: 'b', className: 'qp-mono', children: item.product }),
+              jsx('div', { key: 's', className: 'qp-item-sub', children: (item.merged ? '合并件' : '无合并件') + ' · 盖章：' + ((item.seals && item.seals.length) ? item.seals.join('、') : '无') }),
             ] }),
             jsx('button', { key: 'o', className: 'qp-btn qp-btn-sm', onClick: () => reveal(item.path), children: '打开' }),
           ] })) })
-        : jsx('div', { key: 'e', className: 'qp-hint', children: state ? '还没有归档过的批次。' : '读取中…' }),
+        : jsx('div', { key: 'e', className: 'qp-hint', children: state ? '归档里还没有产品。' : '读取中…' }),
       jsx('div', { key: 'ws', className: 'qp-hint', children: [
         '工作区：',
         jsx('span', { key: 'p', className: 'qp-mono', children: (state && state.workspace) || '—' }),

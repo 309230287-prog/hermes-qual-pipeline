@@ -203,31 +203,43 @@ def _subdirs(folder: Path) -> list[str]:
         return []
 
 
-def list_batches(workspace: Path, limit: int = 12) -> list[dict]:
+def list_products(workspace: Path, limit: int = 15) -> list[dict]:
+    """归档已改成按产品平铺：合并完成\\<产品>.pdf、已盖章的\\<章名>\\<产品>.pdf。"""
     root = workspace / "归档" / "已完成文件"
     rows: dict[str, dict] = {}
 
-    for name in _subdirs(root / "合并完成"):
-        rows.setdefault(name, {"batch": name, "merged": 0, "stamped": 0, "path": ""})
-        folder = root / "合并完成" / name
-        rows[name]["merged"] = _count_pdfs(folder)
-        rows[name]["path"] = str(folder)
+    merged = root / "合并完成"
+    if merged.is_dir():
+        for pdf in merged.glob("*.pdf"):
+            row = rows.setdefault(pdf.stem, {"product": pdf.stem, "merged": False, "stamped": 0,
+                                              "seals": [], "path": str(pdf), "mtime": 0.0})
+            row["merged"] = True
+            try:
+                row["mtime"] = max(row["mtime"], pdf.stat().st_mtime)
+            except OSError:
+                pass
 
-    stamped_root = root / "已盖章的"
-    for seal in _subdirs(stamped_root):
-        if seal.startswith("_"):
-            continue
-        for name in _subdirs(stamped_root / seal):
-            folder = stamped_root / seal / name
-            count = _count_pdfs(folder)
-            row = rows.setdefault(name, {"batch": name, "merged": 0, "stamped": 0, "path": ""})
-            if count > row["stamped"] or not row["path"]:
-                row["path"] = str(folder)
-            row["stamped"] = max(row["stamped"], count)
+    stamped = root / "已盖章的"
+    if stamped.is_dir():
+        for seal in _subdirs(stamped):
+            if seal.startswith(("_", ".")):
+                continue
+            folder = stamped / seal
+            for pdf in folder.glob("*.pdf"):
+                row = rows.setdefault(pdf.stem, {"product": pdf.stem, "merged": False, "stamped": 0,
+                                                  "seals": [], "path": str(pdf), "mtime": 0.0})
+                if seal not in row["seals"]:
+                    row["seals"].append(seal)
+                row["stamped"] = len(row["seals"])
+                try:
+                    row["mtime"] = max(row["mtime"], pdf.stat().st_mtime)
+                except OSError:
+                    pass
 
-    out = [r for r in rows.values() if r["merged"] or r["stamped"]]
-    out.sort(key=lambda r: r["batch"], reverse=True)
-    return out[:limit]
+    out = sorted(rows.values(), key=lambda r: r["mtime"], reverse=True)[:limit]
+    for row in out:
+        row.pop("mtime", None)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -607,7 +619,7 @@ def state(workspace: str | None = None):
             "workspace": str(ws),
             "sealDir": str(seal_dir(ws)),
             "seals": list_seals(ws),
-            "batches": list_batches(ws),
+            "batches": list_products(ws),
             "defaults": defaults,
             "running": job_view(running) if running else None,
             "latest": job_view(latest) if latest and latest.get("status") != "running" else None,

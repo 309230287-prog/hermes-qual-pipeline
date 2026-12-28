@@ -1,10 +1,12 @@
 r"""资质流水线内核：合并 → A4 → 盖章 → 归档。
 
-目录结构与「资质整理平台」完全一致：
-    工作区\合并完成\<批次>\<产品>.pdf
-    工作区\已盖章的\<印章名>\<批次>\<产品>.pdf
-    工作区\归档\已完成文件\合并完成\<批次>\<产品>.pdf
-    工作区\归档\已完成文件\已盖章的\<印章名>\<批次>\<产品>.pdf
+目录结构（2026-12 起归档改成按产品平铺，不再按批次建文件夹）：
+    工作区\合并完成\<批次>\<产品>.pdf                （暂存，归档后这个批次目录会删掉）
+    工作区\已盖章的\<印章名>\<批次>\<产品>.pdf        （暂存）
+    工作区\归档\已完成文件\合并完成\<产品>.pdf
+    工作区\归档\已完成文件\已盖章的\<印章名>\<产品>.pdf
+    工作区\归档\已完成文件\_历史\<产品>\<批次>_合并.pdf / <批次>_<印章名>.pdf   （同产品旧版本）
+    工作区\归档\已完成文件\index.csv                 （产品 / 类型 / 章名 / 页数 / 批次 / 归档文件 / 日期）
 
 只用系统已有的 PyMuPDF / Pillow / numpy，不写台账，不碰平台数据库。
 """
@@ -12,6 +14,7 @@ r"""资质流水线内核：合并 → A4 → 盖章 → 归档。
 from __future__ import annotations
 
 import argparse
+import csv
 import io
 import json
 import os
@@ -571,27 +574,119 @@ def stamp_product(source: Path, target: Path, seal: Seal) -> dict:
 # --------------------------------------------------------------------------- 归档
 
 
+ARCHIVE_HISTORY = "_历史"
+INDEX_FIELDS = ["产品", "类型", "章名", "页数", "批次", "归档文件", "日期"]
+
+
+def _index_path(workspace: Path) -> Path:
+    return workspace / "归档" / "已完成文件" / "index.csv"
+
+
+def _index_read(workspace: Path) -> list[dict]:
+    path = _index_path(workspace)
+    if not path.exists():
+        return []
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as fh:
+            return [row for row in csv.DictReader(fh)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _index_update(workspace: Path, rows: list[dict]) -> None:
+    """把新归档的行写进 index.csv（同「归档文件」的旧行替换掉）。"""
+    if not rows:
+        return
+    path = _index_path(workspace)
+    keep = {row["归档文件"] for row in rows}
+    merged = [r for r in _index_read(workspace) if r.get("归档文件") not in keep] + rows
+    merged.sort(key=lambda r: (str(r.get("产品", "")), str(r.get("类型", "")), str(r.get("章名", ""))))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=INDEX_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(merged)
+
+
+def _unique_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    n = 2
+    while True:
+        cand = path.with_name(f"{path.stem}_{n}{path.suffix}")
+        if not cand.exists():
+            return cand
+        n += 1
+
+
+def _old_batch_of(workspace: Path, relative: str) -> str:
+    for row in _index_read(workspace):
+        if str(row.get("归档文件", "")) == relative and row.get("批次"):
+            return str(row["批次"])
+    return ""
+
+
+def _archive_flat(src_pdf: Path, dest_dir: Path, workspace: Path, batch: str, kind: str, seal: str) -> dict:
+    """把一份 PDF 平铺进归档；同名旧件挪到 _历史\\<产品>\\<旧批次>_<类型>.pdf 再放新的。"""
+    archive_root = workspace / "归档" / "已完成文件"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / src_pdf.name
+    if dest.exists():
+        stem = src_pdf.stem
+        tag = "合并" if kind == "合并" else seal
+        old_batch = _old_batch_of(workspace, str(dest.relative_to(archive_root).as_posix())
+                                  .replace("/", "\\"))
+        if not old_batch or old_batch == "平铺":
+            old_batch = datetime.fromtimestamp(dest.stat().st_mtime).strftime("%Y%m%d_%H%M%S")
+        hist = archive_root / ARCHIVE_HISTORY / stem / f"{old_batch}_{tag}.pdf"
+        hist = _unique_path(hist)
+        hist.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(dest), str(hist))
+    shutil.move(str(src_pdf), str(dest))
+    pages: int | str = ""
+    try:
+        with fitz.open(dest) as doc:
+            pages = doc.page_count
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "产品": dest.stem, "类型": kind, "章名": seal if kind == "盖章" else "",
+        "页数": pages, "批次": batch,
+        "归档文件": str(dest.relative_to(archive_root)), "日期": datetime.now().strftime("%Y-%m-%d"),
+    }
+
+
 def archive_batch(workspace: Path, batch: str, seal_name: str, include_merged: bool = True,
                   include_stamped: bool = True) -> list[str]:
+    """归档：不再按批次建文件夹，直接平铺成 <产品>.pdf（见模块头注释）。"""
     archive_root = workspace / "归档" / "已完成文件"
     moved: list[str] = []
-    pairs = []
+    rows: list[dict] = []
+
     if include_merged:
-        pairs.append((workspace / "合并完成" / batch, archive_root / "合并完成" / batch))
+        src_dir = workspace / "合并完成" / batch
+        if src_dir.is_dir():
+            for pdf in sorted(src_dir.glob("*.pdf")):
+                rows.append(_archive_flat(pdf, archive_root / "合并完成", workspace, batch, "合并", ""))
+            moved.append(str((archive_root / "合并完成").relative_to(workspace)))
+            try:
+                src_dir.rmdir()
+            except OSError:
+                pass
+
     if include_stamped:
-        pairs.append((workspace / "已盖章的" / seal_name / batch,
-                      archive_root / "已盖章的" / seal_name / batch))
-    for source, target in pairs:
-        if not source.exists():
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
-            for item in source.iterdir():
-                shutil.move(str(item), str(target / item.name))
-            source.rmdir()
-        else:
-            shutil.move(str(source), str(target))
-        moved.append(str(target.relative_to(workspace)))
+        src_dir = workspace / "已盖章的" / seal_name / batch
+        if src_dir.is_dir():
+            dest_dir = archive_root / "已盖章的" / seal_name
+            for pdf in sorted(src_dir.glob("*.pdf")):
+                rows.append(_archive_flat(pdf, dest_dir, workspace, batch, "盖章", seal_name))
+            moved.append(str(dest_dir.relative_to(workspace)))
+            try:
+                src_dir.rmdir()
+            except OSError:
+                pass
+
+    _index_update(workspace, rows)
     return moved
 
 
@@ -672,8 +767,8 @@ def run(args) -> dict:
         "paths": {
             "merged": str(merged_dir),
             "stamped": str(stamped_dir),
-            "archived_merged": str(workspace / "归档" / "已完成文件" / "合并完成" / batch),
-            "archived_stamped": str(workspace / "归档" / "已完成文件" / "已盖章的" / args.seal_name / batch),
+            "archived_merged": str(workspace / "归档" / "已完成文件" / "合并完成"),
+            "archived_stamped": str(workspace / "归档" / "已完成文件" / "已盖章的" / args.seal_name),
         },
     }
     _write_log(workspace, batch, payload)
@@ -767,20 +862,21 @@ def preview(args) -> dict:
 def status(args) -> dict:
     workspace = Path(args.workspace).expanduser()
     archive = workspace / "归档" / "已完成文件"
-    batches: dict[str, dict] = {}
+    rows: dict[str, dict] = {}
     merged_root = archive / "合并完成"
-    if merged_root.exists():
-        for batch_dir in sorted(merged_root.iterdir(), key=lambda p: p.name):
-            if batch_dir.is_dir():
-                batches.setdefault(batch_dir.name, {})["merged"] = len(list(batch_dir.glob("*.pdf")))
+    if merged_root.is_dir():
+        for pdf in merged_root.glob("*.pdf"):
+            rows.setdefault(pdf.stem, {"product": pdf.stem, "merged": False, "seals": []})["merged"] = True
     stamped_root = archive / "已盖章的"
-    if stamped_root.exists():
+    if stamped_root.is_dir():
         for seal_dir in sorted(stamped_root.iterdir(), key=lambda p: p.name):
-            if not seal_dir.is_dir():
+            if not seal_dir.is_dir() or seal_dir.name.startswith(("_", ".")):
                 continue
-            for batch_dir in sorted(seal_dir.iterdir(), key=lambda p: p.name):
-                if batch_dir.is_dir():
-                    batches.setdefault(batch_dir.name, {})["stamped"] = len(list(batch_dir.glob("*.pdf")))
+            for pdf in seal_dir.glob("*.pdf"):
+                row = rows.setdefault(pdf.stem, {"product": pdf.stem, "merged": False, "seals": []})
+                if seal_dir.name not in row["seals"]:
+                    row["seals"].append(seal_dir.name)
+    products = sorted(rows.values(), key=lambda r: (not r["merged"], r["product"]))
     log_path = workspace / "系统数据" / "logs" / "qual-pipeline.log"
     runs = []
     if log_path.exists():
@@ -792,7 +888,8 @@ def status(args) -> dict:
                 continue
     return {
         "workspace": str(workspace),
-        "archive_batches": dict(sorted(batches.items(), reverse=True)[:20]),
+        "archive_products": products[:20],
+        "archive_product_count": len(products),
         "recent_runs": runs[-5:],
     }
 
@@ -829,7 +926,8 @@ def same_name_copies(workspace: Path, name: str) -> list[dict]:
     if not archive.is_dir():
         return found
     for dirpath, dirs, files in os.walk(archive):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        # 跳过 . 开头和 _开头的（_历史 / _旧目录 / _superseded 都别再当同步目标）
+        dirs[:] = [d for d in dirs if not d.startswith((".", "_"))]
         if name not in files:
             continue
         path = Path(dirpath) / name
