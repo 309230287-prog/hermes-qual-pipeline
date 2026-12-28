@@ -268,6 +268,7 @@ FOOTER_BOTTOM = 14.0            # 基线距页底下沿，留出打印机裁边
 FOOTER_GRAY = 0.45
 FOOTER_FONTS = (r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\msyh.ttc",
                 r"C:\Windows\Fonts\simsun.ttc")
+FOOTER_MARK_RE = re.compile(r"·\s*第\s*\d+\s*/\s*\d+\s*页")
 
 
 def _footer_fontfile() -> str | None:
@@ -282,40 +283,59 @@ def footer_text(label: str, number: int, total: int) -> str:
 
 
 def add_footers(path: Path, label: str, total: int | None = None,
-                pages: Iterable[int] | None = None) -> dict:
+                pages: Iterable[int] | None = None,
+                incremental: bool = False) -> dict:
     """每页左下角加一行浅灰页脚「<产品名> · 第 N/M 页」。
 
     打印出来一叠证照时，随便翻到哪页都知道是谁的、有没有缺页。
     页面带 /Rotate 时 insert_text 用的是未旋转坐标，点要倒回 derotation 空间、文字按
     page.rotation 转回去，否则会被画到纸外。
+    incremental=True 时优先增量保存（历史大文件批量补页脚用），增量保存失败再退回
+    写临时文件全量保存并原子替换。
     """
     doc = fitz.open(path)
-    count = doc.page_count
-    total = total or count
-    wanted = list(pages) if pages is not None else list(range(1, count + 1))
-    fontfile = _footer_fontfile()
-    drawn = 0
-    for number in wanted:
-        if not 1 <= number <= count:
-            continue
-        page = doc[number - 1]
-        point = fitz.Point(FOOTER_X, page.rect.height - FOOTER_BOTTOM)
-        kwargs = {"fontsize": FOOTER_SIZE, "color": (FOOTER_GRAY, FOOTER_GRAY, FOOTER_GRAY)}
-        if page.rotation:
-            point = point * page.derotation_matrix
-            kwargs["rotate"] = page.rotation
-        if fontfile:
-            page.insert_text(point, footer_text(label, number, total),
-                             fontname="qfoot", fontfile=fontfile, **kwargs)
-        else:
-            page.insert_text(point, footer_text(label, number, total),
-                             fontname="china-ss", **kwargs)
-        drawn += 1
-    tmp = path.with_suffix(".foot.tmp")
-    doc.save(str(tmp), garbage=1, deflate=True)
-    doc.close()
-    os.replace(tmp, path)
-    return {"pages": drawn, "label": label, "font": fontfile or "china-ss"}
+    closed = False
+    try:
+        count = doc.page_count
+        total = total or count
+        wanted = list(pages) if pages is not None else list(range(1, count + 1))
+        fontfile = _footer_fontfile()
+        drawn = 0
+        for number in wanted:
+            if not 1 <= number <= count:
+                continue
+            page = doc[number - 1]
+            point = fitz.Point(FOOTER_X, page.rect.height - FOOTER_BOTTOM)
+            kwargs = {"fontsize": FOOTER_SIZE, "color": (FOOTER_GRAY, FOOTER_GRAY, FOOTER_GRAY)}
+            if page.rotation:
+                point = point * page.derotation_matrix
+                kwargs["rotate"] = page.rotation
+            if fontfile:
+                page.insert_text(point, footer_text(label, number, total),
+                                 fontname="qfoot", fontfile=fontfile, **kwargs)
+            else:
+                page.insert_text(point, footer_text(label, number, total),
+                                 fontname="china-ss", **kwargs)
+            drawn += 1
+        if incremental:
+            try:
+                doc.save(str(path), incremental=True, encryption=fitz.PDF_ENCRYPT_KEEP)
+                return {"pages": drawn, "label": label, "font": fontfile or "china-ss"}
+            except Exception:
+                pass
+        tmp = path.with_suffix(".foot.tmp")
+        try:
+            doc.save(str(tmp), garbage=1, deflate=True)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        doc.close()
+        closed = True
+        os.replace(tmp, path)
+        return {"pages": drawn, "label": label, "font": fontfile or "china-ss"}
+    finally:
+        if not closed:
+            doc.close()
 
 
 # --------------------------------------------------------------------------- 盖章
@@ -1002,6 +1022,104 @@ def page_images(args) -> dict:
         doc.close()
 
 
+# --------------------------------------------------------------------------- 批量补页脚
+
+
+def _short_error(exc: Exception) -> str:
+    text = " ".join(str(exc).split())
+    if len(text) > 160:
+        text = text[:157] + "..."
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+def discover_refooter_files(workspace: Path, keyword: str = "", limit: int = 0) -> list[Path]:
+    """只扫归档下「合并完成」「已盖章的」两个根里的 PDF。"""
+    archive = workspace / "归档" / "已完成文件"
+    roots = [archive / "合并完成", archive / "已盖章的"]
+    files: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*"):
+            if path.is_file() and path.suffix.lower() == ".pdf":
+                files.append(path)
+    files.sort(key=lambda p: (str(p).lower(), str(p)))
+    if keyword:
+        needle = keyword.lower()
+        files = [p for p in files if needle in str(p).lower()]
+    if limit and limit > 0:
+        files = files[:limit]
+    return files
+
+
+def _refooter_one(path: Path, apply: bool) -> tuple[str, str]:
+    """返回 (状态, 错误)：状态为 already / updated / planned / failed。"""
+    try:
+        with fitz.open(path) as doc:
+            if doc.needs_pass:
+                raise ValueError("PDF 加密，无法读取")
+            pages = doc.page_count
+            if pages <= 0:
+                raise ValueError("PDF 没有页面")
+            for index in range(pages):
+                if FOOTER_MARK_RE.search(doc[index].get_text()):
+                    return "already", ""
+        if not apply:
+            return "planned", ""
+        add_footers(path, path.stem, incremental=True)
+        with fitz.open(path) as check:
+            if check.needs_pass:
+                raise ValueError("写完后无法读取（加密）")
+            if check.page_count != pages:
+                raise ValueError(f"写完后页数不对：{check.page_count}，应为 {pages}")
+            for index in range(check.page_count):
+                if not check[index].get_text().strip():
+                    raise ValueError(f"写完后第 {index + 1} 页读不出文字")
+        return "updated", ""
+    except Exception as exc:
+        return "failed", _short_error(exc)
+
+
+def refooter(args) -> dict:
+    started = time.time()
+    workspace = Path(args.workspace).expanduser()
+    if not workspace.is_dir():
+        raise SystemExit(f"工作区不存在：{workspace}")
+    apply = bool(args.apply)
+    files = discover_refooter_files(workspace, getattr(args, "filter", ""),
+                                    int(getattr(args, "limit", 0) or 0))
+    total = len(files)
+    already = 0
+    updated = 0
+    failed: list[dict] = []
+    done = 0
+
+    def work(path: Path):
+        return path, _refooter_one(path, apply)
+
+    jobs = max(1, int(getattr(args, "jobs", 4) or 4))
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for path, (state, error) in pool.map(work, files):
+            done += 1
+            if state == "already":
+                already += 1
+            elif state in ("updated", "planned"):
+                updated += 1
+            else:
+                failed.append({"path": str(path), "error": error})
+            progress("refooter", done, total, path.name)
+    return {
+        "ok": True,
+        "apply": apply,
+        "workspace": str(workspace),
+        "scanned": total,
+        "already": already,
+        "updated": updated,
+        "failed": failed,
+        "elapsed_seconds": round(time.time() - started, 3),
+    }
+
+
 # --------------------------------------------------------------------------- CLI
 
 
@@ -1042,6 +1160,13 @@ def main(argv: list[str]) -> int:
     pages_parser.add_argument("--out", required=True)
     pages_parser.add_argument("--width", type=int, default=460, help="输出图宽度（像素）")
 
+    refooter_parser = sub.add_parser("refooter", help="批量给历史归档 PDF 补页脚")
+    refooter_parser.add_argument("--workspace", required=True)
+    refooter_parser.add_argument("--apply", action="store_true", help="不加就只看计划，不动文件")
+    refooter_parser.add_argument("--jobs", type=int, default=4)
+    refooter_parser.add_argument("--limit", type=int, default=0)
+    refooter_parser.add_argument("--filter", default="")
+
     args = parser.parse_args(argv)
     if args.command == "run":
         payload = run(args)
@@ -1051,6 +1176,8 @@ def main(argv: list[str]) -> int:
         payload = replace_pages(args)
     elif args.command == "pages":
         payload = page_images(args)
+    elif args.command == "refooter":
+        payload = refooter(args)
     else:
         payload = status(args)
 

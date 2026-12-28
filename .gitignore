@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 *.bak
 *.bak-*
+.claude/
 data/tmp/
 data/jobs.json
 data/engine_python.json
