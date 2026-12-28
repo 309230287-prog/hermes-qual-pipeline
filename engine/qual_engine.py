@@ -278,8 +278,20 @@ def _footer_fontfile() -> str | None:
     return None
 
 
+FOOTER_LABEL_MAX_CHARS = 26
+
+
+def footer_label(label: str) -> str:
+    """产品名太长（比如把整个规格表写进文件名）时截短：页脚一行画不下会超出纸右边，
+    超出部分的字连文字提取都抓不到，refooter 复查就会当成「没有页脚」。"""
+    text = " ".join(str(label).split())
+    if len(text) <= FOOTER_LABEL_MAX_CHARS:
+        return text
+    return text[: FOOTER_LABEL_MAX_CHARS - 1] + "…"
+
+
 def footer_text(label: str, number: int, total: int) -> str:
-    return f"{label} · 第 {number}/{total} 页"
+    return f"{footer_label(label)} · 第 {number}/{total} 页"
 
 
 def add_footers(path: Path, label: str, total: int | None = None,
