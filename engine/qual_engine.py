@@ -260,6 +260,64 @@ def normalize_a4(source: Path, target: Path) -> dict:
         raise
 
 
+# --------------------------------------------------------------------------- 页脚
+
+FOOTER_SIZE = 8.5
+FOOTER_X = 36.0
+FOOTER_BOTTOM = 14.0            # 基线距页底下沿，留出打印机裁边
+FOOTER_GRAY = 0.45
+FOOTER_FONTS = (r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\simsun.ttc")
+
+
+def _footer_fontfile() -> str | None:
+    for candidate in FOOTER_FONTS:
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def footer_text(label: str, number: int, total: int) -> str:
+    return f"{label} · 第 {number}/{total} 页"
+
+
+def add_footers(path: Path, label: str, total: int | None = None,
+                pages: Iterable[int] | None = None) -> dict:
+    """每页左下角加一行浅灰页脚「<产品名> · 第 N/M 页」。
+
+    打印出来一叠证照时，随便翻到哪页都知道是谁的、有没有缺页。
+    页面带 /Rotate 时 insert_text 用的是未旋转坐标，点要倒回 derotation 空间、文字按
+    page.rotation 转回去，否则会被画到纸外。
+    """
+    doc = fitz.open(path)
+    count = doc.page_count
+    total = total or count
+    wanted = list(pages) if pages is not None else list(range(1, count + 1))
+    fontfile = _footer_fontfile()
+    drawn = 0
+    for number in wanted:
+        if not 1 <= number <= count:
+            continue
+        page = doc[number - 1]
+        point = fitz.Point(FOOTER_X, page.rect.height - FOOTER_BOTTOM)
+        kwargs = {"fontsize": FOOTER_SIZE, "color": (FOOTER_GRAY, FOOTER_GRAY, FOOTER_GRAY)}
+        if page.rotation:
+            point = point * page.derotation_matrix
+            kwargs["rotate"] = page.rotation
+        if fontfile:
+            page.insert_text(point, footer_text(label, number, total),
+                             fontname="qfoot", fontfile=fontfile, **kwargs)
+        else:
+            page.insert_text(point, footer_text(label, number, total),
+                             fontname="china-ss", **kwargs)
+        drawn += 1
+    tmp = path.with_suffix(".foot.tmp")
+    doc.save(str(tmp), garbage=1, deflate=True)
+    doc.close()
+    os.replace(tmp, path)
+    return {"pages": drawn, "label": label, "font": fontfile or "china-ss"}
+
+
 # --------------------------------------------------------------------------- 盖章
 
 
@@ -600,6 +658,7 @@ def _merge_all(products: list[Product], merged_dir: Path, report: BatchReport, j
             info = merge_product(product, staging)
             a4 = normalize_a4(staging, target)
             staging.unlink(missing_ok=True)
+            add_footers(target, product.name)
             return product, target, info, a4, None
         except Exception as exc:
             staging.unlink(missing_ok=True)
@@ -867,6 +926,10 @@ def replace_pages(args) -> dict:
     staging.mkdir(parents=True, exist_ok=True)
     merged = staging / f"{file.stem}.merged.pdf"
     built = build_replaced_merged(base, old_pages, new_file, merged)
+    # 换进来的新页也要有页脚（保留的旧页本来就有；页码按新总页数写）
+    insert_at = min(old_pages)
+    add_footers(merged, file.stem, total=built["pages"],
+                pages=range(insert_at, insert_at + built["new_pages"]))
 
     backup_root = workspace / "系统数据" / "替换备份" / f"{time.strftime('%Y%m%d_%H%M%S')}_{file.stem}"
     seals: dict[str, Seal] = {}
